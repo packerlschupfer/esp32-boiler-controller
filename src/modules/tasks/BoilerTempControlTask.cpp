@@ -569,29 +569,58 @@ void BoilerTempControlTask(void* parameter) {
                     // 2026-10-25 review. Enforced here because this is the only place that can
                     // withhold stage 2 without fighting the controller for the relay.
                     const bool failsafeAllowsFull = CentralizedFailsafe::fullPowerPermitted();
-                    const bool highPower = (output.powerLevel == BoilerTempController::PowerLevel::FULL) &&
+                    const bool pidWantsFull =
+                        (output.powerLevel == BoilerTempController::PowerLevel::FULL);
+                    const bool highPower = pidWantsFull &&
                                            permission.highPowerAllowed && boostAllowed &&
                                            failsafeAllowsFull;
-                    static bool boostDeniedLogged = false;
-                    if (output.powerLevel == BoilerTempController::PowerLevel::FULL && !boostAllowed) {
-                        if (!boostDeniedLogged) {
-                            if (!waterBoostAllowed) {
-                                LOG_INFO(TAG, "Stage 2 withheld: water charge, w/boost %u (output %.1f, target %.1f, gap %.1f)",
-                                         static_cast<unsigned>(SRP::getSystemSettings().water_boost_mode),
-                                         tempToFloat(currentTemp), tempToFloat(targetTemp),
-                                         tempToFloat(SRP::getSystemSettings().water_boost_gap));
-                            } else {
-                                LOG_INFO(TAG, "Stage 2 withheld: flow target %.1f below h/boostMin %.1f",
-                                         tempToFloat(targetTemp),
-                                         tempToFloat(SRP::getSystemSettings().heating_boost_min_target));
-                            }
-                            boostDeniedLogged = true;
+
+                    // ONE LATCH PER REASON, and the reason this matters is not obvious.
+                    //
+                    // These two used to share a single `boostDeniedLogged`, which re-armed only
+                    // when the COMBINED `boostAllowed` became true. The gates are mode-exclusive
+                    // (a water charge is exempt from h/boostMin, and `waterGated` is false
+                    // outside water mode), so only one of them can fire at a time - but the
+                    // shared flag PERSISTED ACROSS THE MODE CHANGE, because `boostAllowed` stayed
+                    // false throughout. So heating withholding stage 2 under h/boostMin claimed
+                    // the flag, and the water charge that followed never logged its line.
+                    //
+                    // Measured 2026-12-01 by the alert session: a charge entered on a seamless
+                    // HEATING->WATER switch logged nothing, while charges that began with heating
+                    // idle logged normally. **Since h/boostMin went to 700 on 2026-12-03 the
+                    // heating gate withholds above -14.4 C, i.e. nearly always**, so the water
+                    // line would have been suppressed nearly always. That line is the only live
+                    // evidence the w/boost gate acted, so losing it blinds the w/boost comparison
+                    // exactly when the gate is most active.
+                    //
+                    // Each flag now tracks ONLY its own gate. The mode exclusivity above is then
+                    // an observation rather than something the logging depends on.
+                    static bool waterBoostDeniedLogged = false;
+                    if (pidWantsFull && !waterBoostAllowed) {
+                        if (!waterBoostDeniedLogged) {
+                            LOG_INFO(TAG, "Stage 2 withheld: water charge, w/boost %u (output %.1f, target %.1f, gap %.1f)",
+                                     static_cast<unsigned>(SRP::getSystemSettings().water_boost_mode),
+                                     tempToFloat(currentTemp), tempToFloat(targetTemp),
+                                     tempToFloat(SRP::getSystemSettings().water_boost_gap));
+                            waterBoostDeniedLogged = true;
                         }
                     } else {
-                        boostDeniedLogged = false;
+                        waterBoostDeniedLogged = false;
+                    }
+
+                    static bool heatingBoostDeniedLogged = false;
+                    if (pidWantsFull && !heatingBoostAllowed) {
+                        if (!heatingBoostDeniedLogged) {
+                            LOG_INFO(TAG, "Stage 2 withheld: flow target %.1f below h/boostMin %.1f",
+                                     tempToFloat(targetTemp),
+                                     tempToFloat(SRP::getSystemSettings().heating_boost_min_target));
+                            heatingBoostDeniedLogged = true;
+                        }
+                    } else {
+                        heatingBoostDeniedLogged = false;
                     }
                     static bool failsafeDeniedLogged = false;
-                    if (output.powerLevel == BoilerTempController::PowerLevel::FULL && !failsafeAllowsFull) {
+                    if (pidWantsFull && !failsafeAllowsFull) {
                         if (!failsafeDeniedLogged) {
                             LOG_WARN(TAG, "Stage 2 withheld: failsafe level %s - the boiler runs "
                                           "at half power until this clears",
